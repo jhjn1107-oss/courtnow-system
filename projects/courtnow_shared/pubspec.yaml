@@ -1,0 +1,11 @@
+name: courtnow_shared
+description: Shared local PostgreSQL API client for CourtNow apps.
+version: 1.0.0
+publish_to: none
+
+environment:
+  sdk: ^3.11.3
+
+dependencies:
+  http: ^1.5.0
+

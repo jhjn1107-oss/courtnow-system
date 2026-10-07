@@ -1,0 +1,61 @@
+# Local tools and downloads outside the application source
+/flutter/
+/downloads/
+
+# Secrets and local configuration
+**/.env
+**/.env.*
+!**/.env.example
+**/serviceAccountKey.json
+**/*.pem
+**/*.p12
+**/*.keystore
+**/key.properties
+**/google-services.json
+**/GoogleService-Info.plist
+**/firebase.json
+
+# Personal editor settings, logs, and temporary files
+**/.idea/
+**/.vscode/
+**/*.log
+**/logs/
+**/*.tmp
+**/*.temp
+**/*.bak
+**/*.swp
+**/*.swo
+**/*~
+
+# Downloaded dependencies, caches, and data
+**/node_modules/
+**/.cache/
+**/.gradle/
+**/Pods/
+**/DerivedData/
+**/datasets/
+**/dataset/
+
+# Python
+**/.venv/
+**/venv/
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+
+# Native build packages
+**/*.apk
+**/*.aab
+**/*.ipa
+**/*.dSYM/
+
+# Flutter and local build output
+**/.dart_tool/
+**/build/
+**/.flutter-plugins-dependencies
+**/android/local.properties
+**/ios/Flutter/flutter_export_environment.sh
+**/macos/Flutter/ephemeral/
+**/ios/Flutter/Generated.xcconfig
+**/macos/Flutter/Flutter-Generated.xcconfig
+**/*.iml
