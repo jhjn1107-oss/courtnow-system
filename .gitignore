@@ -38,6 +38,7 @@
 
 # Python
 **/.venv/
+**/.venv-win/
 **/venv/
 **/__pycache__/
 **/*.py[cod]
@@ -59,3 +60,22 @@
 **/ios/Flutter/Generated.xcconfig
 **/macos/Flutter/Flutter-Generated.xcconfig
 **/*.iml
+
+# Upload hygiene: machine-specific diagnostics and legacy experiments
+**/Ultralytics/
+**/runtime_db_baseline.json
+**/runtime_roi_gpu_check.py
+**/courtnow_colab.ipynb
+**/flutter_*.png
+**/firebase_options.dart
+**/*.jks
+**/*.key
+**/*.pfx
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+**/*.dump
+**/*.backup
+**/linux/flutter/ephemeral/
+**/windows/flutter/ephemeral/
+**/ios/Flutter/ephemeral/

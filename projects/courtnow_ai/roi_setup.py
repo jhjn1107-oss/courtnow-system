@@ -12,7 +12,7 @@ CourtNow - ROI 코트 영역 설정 도구
   - 마우스로 코트 꼭짓점 4개 클릭 (시계방향)
   - 'z': 마지막 점 취소
   - 'r': 현재 코트 리셋
-  - 's': Firebase에 저장
+  - 's': PostgreSQL API에 저장
   - 'q': 종료
 """
 
@@ -37,6 +37,169 @@ total_court_count  = 0
 
 def init_firebase():
     return connect()
+
+
+def _roi_document(raw):
+    """Read the versioned format while retaining older pixel polygons."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            raw = None
+    if isinstance(raw, dict) and raw.get("version") == 2:
+        return raw
+    if isinstance(raw, list):
+        return {"version": 2, "courts": {
+            str(i): {"normalized": False, "points": points}
+            for i, points in enumerate(raw) if points
+        }}
+    return {"version": 2, "courts": {}}
+
+
+def normalized_points(points, width, height):
+    if width <= 1 or height <= 1 or len(points) != 4:
+        raise ValueError("Four points and a valid frame are required")
+    polygon = np.asarray(points, dtype=np.float32)
+    if not np.isfinite(polygon).all() or abs(cv2.contourArea(polygon)) < 1:
+        raise ValueError("ROI polygon is invalid")
+    if (polygon < 0).any() or (polygon[:, 0] >= width).any() or (polygon[:, 1] >= height).any():
+        raise ValueError("ROI points must be inside the frame")
+    return [[float(x / (width - 1)), float(y / (height - 1))] for x, y in polygon]
+
+
+def roi_for_frame(raw, court_index, width, height):
+    entry = _roi_document(raw)["courts"].get(str(court_index))
+    if not isinstance(entry, dict):
+        return None
+    points = np.asarray(entry.get("points", []), dtype=np.float32)
+    if points.shape != (4, 2) or not np.isfinite(points).all():
+        return None
+    if entry.get("normalized"):
+        if (points < 0).any() or (points > 1).any():
+            return None
+        points *= np.array([width - 1, height - 1], dtype=np.float32)
+    if abs(cv2.contourArea(points)) < 1:
+        return None
+    return np.rint(points).astype(np.int32)
+
+
+# Clockwise, portrait-camera floor guide. Never persisted over calibrated ROIs.
+FIXED_ROI_POINTS = ((0.35, 0.30), (0.65, 0.30), (0.92, 0.90), (0.08, 0.90))
+
+
+def fixed_roi_for_frame(width, height):
+    if width <= 1 or height <= 1:
+        raise ValueError("Invalid frame dimensions")
+    return (np.asarray(FIXED_ROI_POINTS, np.float32)
+            * np.asarray([width - 1, height - 1], np.float32))
+
+
+def analysis_roi(raw, court_index, width, height, mode="fixed"):
+    if mode == "fixed":
+        return fixed_roi_for_frame(width, height)
+    if mode == "saved":
+        return roi_for_frame(raw, court_index, width, height)
+    raise ValueError("COURTNOW_ROI_MODE must be fixed or saved")
+
+
+def updated_roi(raw, court_index, points, width, height):
+    document = _roi_document(raw)
+    document["courts"][str(court_index)] = {
+        "normalized": True,
+        "points": normalized_points(points, width, height),
+    }
+    return json.dumps(document, ensure_ascii=False)
+
+
+class LiveROIEditor:
+    """Freeze one received phone frame and collect its four court corners."""
+
+    def __init__(self):
+        self.frame = None
+        self.points = []
+
+    @property
+    def active(self):
+        return self.frame is not None
+
+    def start(self, frame):
+        self.frame = frame.copy()
+        self.points = []
+
+    def cancel(self):
+        self.frame = None
+        self.points = []
+
+    def on_mouse(self, event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN and self.active and len(self.points) < 4:
+            self.points.append((x, y))
+
+    def draw(self):
+        overlay = self.frame.copy()
+        for point in self.points:
+            cv2.circle(overlay, point, 5, (0, 255, 255), -1)
+        if len(self.points) > 1:
+            cv2.polylines(overlay, [np.asarray(self.points, np.int32)],
+                          len(self.points) == 4, (0, 255, 255), 2)
+        cv2.putText(overlay, f"ROI: {len(self.points)}/4 | Click floor corners in order",
+                    (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+        return overlay
+
+
+class ROIEditorControls:
+    """Mouse toolbar above the image; stored ROI points remain image-relative."""
+
+    toolbar_height = 92
+    actions = ("edit", "save", "undo", "cancel")
+    labels = ("SET ROI / REDRAW", "SAVE ROI", "UNDO POINT", "CANCEL")
+
+    def __init__(self, editor):
+        self.editor = editor
+        self.width = 0
+        self.height = 0
+        self.pending_action = None
+        self.message = ""
+
+    def enabled(self, action):
+        return (action == "edit"
+                or (self.editor.active and action == "save" and len(self.editor.points) == 4)
+                or (self.editor.active and action == "undo" and bool(self.editor.points))
+                or (self.editor.active and action == "cancel"))
+
+    def on_mouse(self, event, x, y, flags, param):
+        if event != cv2.EVENT_LBUTTONDOWN or not 0 <= x < self.width:
+            return
+        if 8 <= y < 48:
+            action = self.actions[min(x * len(self.actions) // self.width, 3)]
+            if self.enabled(action):
+                self.pending_action = action
+            return
+        if self.toolbar_height <= y < self.toolbar_height + self.height:
+            self.editor.on_mouse(event, x, y - self.toolbar_height, flags, param)
+
+    def consume_action(self):
+        action, self.pending_action = self.pending_action, None
+        return action
+
+    def draw(self, preview):
+        self.height, self.width = preview.shape[:2]
+        toolbar = np.full((self.toolbar_height, self.width, 3), (28, 28, 28), np.uint8)
+        for index, (action, label) in enumerate(zip(self.actions, self.labels)):
+            left = index * self.width // len(self.actions)
+            right = (index + 1) * self.width // len(self.actions)
+            color = (95, 95, 95) if self.enabled(action) else (45, 45, 45)
+            if action == "edit" and self.editor.active:
+                color = (0, 125, 175)
+            cv2.rectangle(toolbar, (left + 4, 8), (right - 4, 47), color, -1)
+            scale = min(0.55, max(0.2, (right - left - 16) / max(len(label) * 12, 1)))
+            text_color = (255, 255, 255) if self.enabled(action) else (125, 125, 125)
+            cv2.putText(toolbar, label, (left + 10, 33), cv2.FONT_HERSHEY_SIMPLEX,
+                        scale, text_color, 1, cv2.LINE_AA)
+        status = (f"EDIT ROI: {len(self.editor.points)}/4 points | Click four floor corners, then SAVE ROI"
+                  if self.editor.active else "LIVE | Click SET ROI / REDRAW to replace the current ROI")
+        cv2.putText(toolbar, self.message or status, (10, 73),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 230, 255), 1, cv2.LINE_AA)
+        return np.vstack((toolbar, preview))
 
 
 def select_gym(db):
@@ -246,7 +409,13 @@ def main():
                 else:
                     roi_list.append([])
 
-            roi_json = json.dumps(roi_list)
+            # Store coordinates relative to the image and retain any other ROI.
+            source = base_frame if MODE == "image" else frame
+            height, width = source.shape[:2]
+            roi_json = gym_data.get("courtROI", "")
+            for index, court in enumerate(roi_list):
+                if court:
+                    roi_json = updated_roi(roi_json, index, court, width, height)
 
             db.collection("gyms").document(gym_id).update({
                 "courtROI": roi_json,

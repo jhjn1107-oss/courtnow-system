@@ -1,4 +1,3 @@
-"""CourtNow local API: FastAPI + PostgreSQL + realtime WebSocket."""
 
 from __future__ import annotations
 
@@ -29,6 +28,7 @@ ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 TOKEN_SECRET = os.getenv("TOKEN_SECRET", "")
 INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY", "")
 TOKEN_TTL_SECONDS = 8 * 60 * 60
+DEMO_MODE = os.getenv("COURTNOW_DEMO_MODE", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 if not DATABASE_URL or not ADMIN_PASSWORD or not TOKEN_SECRET:
     raise RuntimeError("DATABASE_URL, ADMIN_PASSWORD and TOKEN_SECRET must be set")
@@ -68,6 +68,11 @@ class LoginPayload(BaseModel):
     password: str
 
 
+class ReservationPayload(BaseModel):
+    courtIndex: int
+    ticketNumber: str = Field(min_length=1, max_length=32)
+
+
 class RealtimeHub:
     def __init__(self) -> None:
         self.clients: set[WebSocket] = set()
@@ -96,13 +101,106 @@ logger = logging.getLogger(__name__)
 
 
 CALL_TIMEOUT_SECONDS = 5 * 60
+OBSERVATION_TTL_SECONDS = 6.0
+
+
+def _observation_unknown(value: Any) -> bool:
+    if not isinstance(value, dict) or value.get("status") != "active":
+        return True
+    seen = value.get("lastSeen")
+    return (not isinstance(seen, (int, float))
+            or not 0 <= time.time() - seen <= OBSERVATION_TTL_SECONDS)
+
+
+def _court_enabled(court_index: int) -> bool:
+    return not DEMO_MODE or court_index == 0
+
+
+def _require_demo_court(court_index: Any, *, allow_any: bool = False) -> None:
+    if DEMO_MODE and (type(court_index) is not int
+                      or court_index not in ((0, -1) if allow_any else (0,))):
+        raise HTTPException(status_code=403, detail="Demo mode only allows court 1")
+
+
+def _reservation_indices(statuses: list) -> range:
+    return range(min(1, len(statuses)) if DEMO_MODE else len(statuses))
+
+
+def _same_json(left: Any, right: Any) -> bool:
+    # Python considers True == 1; hidden JSON values must keep their types too.
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def _roi_entries(raw: Any) -> dict:
+    if raw is None or raw == "":
+        return {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            raise HTTPException(status_code=422, detail="Invalid ROI document")
+    if isinstance(raw, list):
+        return {str(i): {"normalized": False, "points": points}
+                for i, points in enumerate(raw) if points}
+    if isinstance(raw, dict) and isinstance(raw.get("courts"), dict):
+        return raw["courts"]
+    raise HTTPException(status_code=422, detail="Invalid ROI document")
+
+
+def _guard_demo_gym_patch(current: dict, patch: dict) -> None:
+    if not DEMO_MODE:
+        return
+    for key in ("courtCount", "courtPositions", "courtOrientations", "demoMode"):
+        if key in patch and _apply_value(current.get(key), patch[key]) != current.get(key):
+            raise HTTPException(status_code=403, detail="Court configuration is read-only in demo mode")
+    if "courtStatus" in patch:
+        old = current.get("courtStatus", [])
+        new = _apply_value(old, patch["courtStatus"])
+        if (not isinstance(new, list) or len(new) != len(old)
+                or not _same_json(new[1:], old[1:])):
+            raise HTTPException(status_code=403, detail="Hidden court states must be preserved")
+    for key in ("courtStatusByCourt", "courtObservation"):
+        if key in patch:
+            if not isinstance(patch[key], dict):
+                raise HTTPException(status_code=422, detail="Invalid court patch")
+            if any(index != "0" for index in patch[key]):
+                raise HTTPException(status_code=403, detail="Hidden courts are read-only")
+    if "courtTickets" in patch:
+        old = current.get("courtTickets") or {}
+        new = _apply_value(old, patch["courtTickets"])
+        if not isinstance(new, dict) or not _same_json(
+                {k: v for k, v in old.items() if k != "0"},
+                {k: v for k, v in new.items() if k != "0"}):
+            raise HTTPException(status_code=403, detail="Hidden court tickets must be preserved")
+    if "courtROI" in patch:
+        old = _roi_entries(current.get("courtROI"))
+        new = _roi_entries(patch["courtROI"])
+        if not _same_json({k: v for k, v in old.items() if k != "0"},
+                          {k: v for k, v in new.items() if k != "0"}):
+            raise HTTPException(status_code=403, detail="Hidden court ROIs must be preserved")
+
+
+def _court_unknown(data: dict[str, Any], court_index: int) -> bool:
+    observations = data.get("courtObservation") or {}
+    if DEMO_MODE and court_index == 0:
+        return _observation_unknown(observations.get("0"))
+    return (isinstance(observations, dict)
+            and isinstance(observations.get(str(court_index)), dict)
+            and _observation_unknown(observations[str(court_index)]))
+
+
+def _next_queue_number(session: Session, gym_id: str) -> int:
+    rows = session.scalars(select(QueueItem).where(QueueItem.gym_id == gym_id)).all()
+    return max((row.data.get("number", 0) for row in rows
+                if isinstance(row.data.get("number"), int)), default=0) + 1
 
 
 def _dispatch_next(session: Session, gym: Gym, court_index: int) -> bool:
+    if not _court_enabled(court_index):
+        return False
     statuses = list(gym.data.get("courtStatus", []))
     if court_index < 0 or court_index >= len(statuses) or statuses[court_index] == 2:
         return False
-
     queue_rows = list(session.scalars(
         select(QueueItem)
         .where(QueueItem.gym_id == gym.id)
@@ -134,6 +232,8 @@ def _dispatch_next(session: Session, gym: Gym, court_index: int) -> bool:
 
 
 def _mark_called_playing(session: Session, gym_id: str, court_index: int) -> bool:
+    if not _court_enabled(court_index):
+        return False
     changed = False
     rows = session.scalars(
         select(QueueItem)
@@ -179,6 +279,8 @@ async def _expire_calls_worker() -> None:
                         if item.data.get("status") != "called":
                             continue
                         court_index = item.data.get("courtIndex", -1)
+                        if not _court_enabled(court_index):
+                            continue
                         if now - _called_at(item) < timedelta(seconds=CALL_TIMEOUT_SECONDS):
                             continue
                         item.data = _merge(item.data, {"status": "skipped"})
@@ -253,14 +355,29 @@ def _merge(current: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
 
 
 def _document(row: Gym | QueueItem) -> dict[str, Any]:
-    return {"id": row.id, "data": row.data}
+    data = dict(row.data)
+    if isinstance(row, Gym):
+        data["demoMode"] = DEMO_MODE  # Response metadata only; never persist it.
+        observations = dict(data.get("courtObservation") or {})
+        for index, value in observations.items():
+            if _observation_unknown(value):
+                observations[index] = {**value, "status": "unknown",
+                                       "reason": value.get("reason") or "analysis_stale",
+                                       "personCount": None, "insidePersonCount": None,
+                                       "totalPersonCount": (value.get("totalPersonCount")
+                                           if isinstance(value.get("lastSeen"), (int, float))
+                                           and 0 <= time.time() - value["lastSeen"] <= OBSERVATION_TTL_SECONDS
+                                           else None), "occupancy": None}
+        data["courtObservation"] = observations
+    return {"id": row.id, "data": data}
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    Base.metadata.create_all(engine)
+    if not DEMO_MODE:
+        Base.metadata.create_all(engine)
     with SessionLocal.begin() as session:
-        if session.get(Gym, "CYzgOAjqJcaKUqq8Z9Uq") is None:
+        if not DEMO_MODE and session.get(Gym, "CYzgOAjqJcaKUqq8Z9Uq") is None:
             session.add(
                 Gym(
                     id="CYzgOAjqJcaKUqq8Z9Uq",
@@ -301,10 +418,10 @@ app.add_middleware(
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
+def health() -> dict[str, Any]:
     with SessionLocal() as session:
         session.execute(select(Gym.id).limit(1))
-    return {"status": "ok", "database": "postgresql"}
+    return {"status": "ok", "database": "postgresql", "demoMode": DEMO_MODE}
 
 
 @app.post("/api/admin/login")
@@ -347,12 +464,11 @@ async def update_gym(
     authorization: str | None = Header(default=None),
     x_internal_key: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    public_fields = {"courtStatus", "courtTickets"}
     is_privileged = (
         (INTERNAL_API_KEY and hmac.compare_digest(x_internal_key or "", INTERNAL_API_KEY))
         or _valid_token((authorization or "").removeprefix("Bearer "))
     )
-    if not is_privileged and not set(payload.data).issubset(public_fields):
+    if not is_privileged:
         raise HTTPException(status_code=401, detail="Admin authorization required")
     queue_changed = False
     with SessionLocal.begin() as session:
@@ -360,9 +476,42 @@ async def update_gym(
         if row is None:
             raise HTTPException(status_code=404, detail="Gym not found")
         previous_status = list(row.data.get("courtStatus", []))
-        row.data = _merge(row.data, payload.data)
+        previous_observations = row.data.get("courtObservation") or {}
+        patch = dict(payload.data)
+        _guard_demo_gym_patch(row.data, patch)
+        if "courtObservation" in patch:
+            incoming = patch["courtObservation"]
+            if not isinstance(incoming, dict):
+                raise HTTPException(status_code=422, detail="Invalid court observation")
+            for value in incoming.values():
+                if not isinstance(value, dict) or value.get("status") not in ("active", "unknown"):
+                    raise HTTPException(status_code=422, detail="Invalid court observation")
+                value["lastSeen"] = time.time()
+            patch["courtObservation"] = {
+                **(row.data.get("courtObservation") or {}), **incoming,
+            }
+        if "courtStatusByCourt" in patch:
+            if not (INTERNAL_API_KEY and hmac.compare_digest(x_internal_key or "", INTERNAL_API_KEY)):
+                raise HTTPException(status_code=401, detail="Internal authorization required")
+            changes = patch.pop("courtStatusByCourt")
+            if not isinstance(changes, dict) or len(changes) != 1:
+                raise HTTPException(status_code=422, detail="One court status change is required")
+            index_text, status_value = next(iter(changes.items()))
+            try:
+                index = int(index_text)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="Invalid court index")
+            if not 0 <= index < len(previous_status) or status_value not in (0, 2):
+                raise HTTPException(status_code=422, detail="Invalid court status change")
+            next_status = list(previous_status)
+            # Empty AI observations must preserve an existing called reservation.
+            next_status[index] = (previous_status[index]
+                                  if status_value == 0 and previous_status[index] != 2
+                                  else status_value)
+            patch["courtStatus"] = next_status
+        row.data = _merge(row.data, patch)
         row.updated_at = datetime.now(timezone.utc)
-        if "courtStatus" in payload.data:
+        if "courtStatus" in patch:
             next_status = list(row.data.get("courtStatus", previous_status))
             for index, status_value in enumerate(next_status):
                 previous = previous_status[index] if index < len(previous_status) else 0
@@ -380,6 +529,18 @@ async def update_gym(
                         })
                 elif status_value == 0 and previous == 2:
                     queue_changed |= _dispatch_next(session, row, index)
+        if "courtObservation" in patch:
+            for index_text, value in payload.data["courtObservation"].items():
+                try:
+                    index = int(index_text)
+                except (TypeError, ValueError):
+                    continue
+                old_value = previous_observations.get(index_text) or {}
+                if (isinstance(value, dict) and value.get("status") == "active"
+                        and _observation_unknown(old_value)
+                        and 0 <= index < len(row.data.get("courtStatus", []))
+                        and row.data["courtStatus"][index] == 0):
+                    queue_changed |= _dispatch_next(session, row, index)
     await hub.notify(f"gyms/{gym_id}")
     if queue_changed:
         await hub.notify(f"gyms/{gym_id}/queue")
@@ -388,6 +549,8 @@ async def update_gym(
 
 @app.delete("/api/gyms/{gym_id}", dependencies=[Depends(require_admin)])
 async def remove_gym(gym_id: str) -> dict[str, bool]:
+    if DEMO_MODE:
+        raise HTTPException(status_code=403, detail="Gym deletion is disabled in demo mode")
     with SessionLocal() as session:
         row = session.get(Gym, gym_id)
         if row is not None:
@@ -395,6 +558,65 @@ async def remove_gym(gym_id: str) -> dict[str, bool]:
             session.commit()
     await hub.notify("gyms")
     return {"deleted": True}
+
+
+@app.post("/api/gyms/{gym_id}/reservations")
+async def reserve_court(gym_id: str, payload: ReservationPayload) -> dict[str, Any]:
+    """Reserve from stored court status under the gym row lock, independent of AI availability."""
+    _require_demo_court(payload.courtIndex, allow_any=True)
+    ticket = payload.ticketNumber.strip()
+    if not ticket:
+        raise HTTPException(status_code=422, detail="Invalid ticket number")
+    with SessionLocal.begin() as session:
+        gym = session.scalar(select(Gym).where(Gym.id == gym_id).with_for_update())
+        if gym is None:
+            raise HTTPException(status_code=404, detail="Gym not found")
+        statuses = list(gym.data.get("courtStatus", []))
+        pending_rows = session.scalars(select(QueueItem).where(QueueItem.gym_id == gym_id)).all()
+        def has_prior(index: int) -> bool:
+            return any(row.data.get("status") in ("waiting", "called")
+                       and row.data.get("courtIndex") in (index, -1)
+                       for row in pending_rows)
+        court_index = payload.courtIndex
+        if court_index == -1:
+            court_index = next((i for i in _reservation_indices(statuses)
+                                if statuses[i] == 0
+                                and not has_prior(i)), -1)
+            if court_index == -1:
+                number = _next_queue_number(session, gym_id)
+                item = QueueItem(gym_id=gym_id, data={
+                    "number": number, "courtIndex": -1,
+                    "ticketNumber": ticket, "status": "waiting",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
+                session.add(item)
+                # No court is allocated until an available court has no prior queue.
+                available = False
+        if court_index != -1 and not 0 <= court_index < len(statuses):
+            raise HTTPException(status_code=422, detail="Invalid court index")
+        if court_index != -1 and statuses[court_index] not in (0, 1, 2):
+            raise HTTPException(status_code=409, detail="Court status is unavailable")
+        if court_index != -1:
+            number = _next_queue_number(session, gym_id)
+            available = statuses[court_index] == 0 and not has_prior(court_index)
+            item = QueueItem(gym_id=gym_id, data={
+                "number": number, "courtIndex": court_index,
+                "ticketNumber": ticket,
+                "status": "called" if available else "waiting",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                **({"calledAt": datetime.now(timezone.utc).isoformat()} if available else {}),
+            })
+            session.add(item)
+        if available:
+            statuses[court_index] = 1
+            tickets = dict(gym.data.get("courtTickets", {}))
+            tickets[str(court_index)] = ticket
+            gym.data = _merge(gym.data, {"courtStatus": statuses, "courtTickets": tickets})
+            gym.updated_at = datetime.now(timezone.utc)
+    await hub.notify(f"gyms/{gym_id}/queue")
+    if available:
+        await hub.notify(f"gyms/{gym_id}")
+    return {"queueItem": _document(item), "courtIndex": court_index}
 
 
 @app.get("/api/gyms/{gym_id}/queue")
@@ -417,8 +639,9 @@ def list_queue(
     return [_document(row) for row in rows]
 
 
-@app.post("/api/gyms/{gym_id}/queue")
+@app.post("/api/gyms/{gym_id}/queue", dependencies=[Depends(require_admin)])
 async def create_queue_item(gym_id: str, payload: Payload) -> dict[str, Any]:
+    _require_demo_court(payload.data.get("courtIndex", -1), allow_any=True)
     with SessionLocal() as session:
         if session.get(Gym, gym_id) is None:
             raise HTTPException(status_code=404, detail="Gym not found")
@@ -429,22 +652,43 @@ async def create_queue_item(gym_id: str, payload: Payload) -> dict[str, Any]:
     return _document(row)
 
 
-@app.patch("/api/gyms/{gym_id}/queue/{item_id}")
+@app.patch("/api/gyms/{gym_id}/queue/{item_id}", dependencies=[Depends(require_admin)])
 async def update_queue_item(gym_id: str, item_id: str, payload: Payload) -> dict[str, Any]:
     with SessionLocal() as session:
+        gym = session.scalar(select(Gym).where(Gym.id == gym_id).with_for_update())
         row = session.get(QueueItem, item_id)
         if row is None or row.gym_id != gym_id:
             raise HTTPException(status_code=404, detail="Queue item not found")
+        _require_demo_court(row.data.get("courtIndex", -1), allow_any=True)
+        _require_demo_court(_merge(row.data, payload.data).get("courtIndex", -1), allow_any=True)
+        previous = dict(row.data)
         row.data = _merge(row.data, payload.data)
         row.updated_at = datetime.now(timezone.utc)
+        if (gym is not None and previous.get('status') == 'called'
+                and row.data.get('status') == 'cancelled'):
+            index = previous.get('courtIndex', -1)
+            statuses = list(gym.data.get('courtStatus', []))
+            if 0 <= index < len(statuses) and statuses[index] == 1:
+                statuses[index] = 0
+                tickets = dict(gym.data.get('courtTickets', {}))
+                tickets.pop(str(index), None)
+                gym.data = _merge(gym.data, {'courtStatus': statuses, 'courtTickets': tickets})
+                gym.updated_at = datetime.now(timezone.utc)
+                session.flush()
+                _dispatch_next(session, gym, index)
         session.commit()
     await hub.notify(f"gyms/{gym_id}/queue")
+    await hub.notify(f"gyms/{gym_id}")
     return _document(row)
 
 
-@app.delete("/api/gyms/{gym_id}/queue/{item_id}")
+@app.delete("/api/gyms/{gym_id}/queue/{item_id}", dependencies=[Depends(require_admin)])
 async def remove_queue_item(gym_id: str, item_id: str) -> dict[str, bool]:
     with SessionLocal() as session:
+        if DEMO_MODE:
+            row = session.get(QueueItem, item_id)
+            if row is not None and row.gym_id == gym_id:
+                _require_demo_court(row.data.get("courtIndex", -1), allow_any=True)
         session.execute(delete(QueueItem).where(QueueItem.id == item_id, QueueItem.gym_id == gym_id))
         session.commit()
     await hub.notify(f"gyms/{gym_id}/queue")

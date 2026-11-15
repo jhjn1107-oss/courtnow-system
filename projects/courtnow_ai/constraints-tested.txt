@@ -1,0 +1,7 @@
+# Versions observed on the source PC; GPU torch build is platform dependent.
+ultralytics==8.4.175
+opencv-python==5.0.0.93
+numpy==2.5.2
+scipy==1.18.1
+websockets==17.2
+psutil==7.2.2

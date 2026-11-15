@@ -12,4 +12,5 @@ opencv-python
 numpy
 scipy
 websockets
+psutil>=7,<8
 

@@ -1,16 +1,20 @@
 import 'dart:async';
 import 'dart:typed_data';
+import 'dart:convert';
+import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:camera/camera.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'package:web_socket_channel/status.dart' as status;
 import 'package:image/image.dart' as img;
+import 'camera_geometry.dart';
 
 // =========================================================
 // 진입점
 // =========================================================
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
   final cameras = await availableCameras();
   runApp(CameraApp(cameras: cameras));
 }
@@ -50,20 +54,18 @@ class _StreamScreenState extends State<StreamScreen> {
   WebSocketChannel? _channel;
   ConnState _connState = ConnState.disconnected;
 
-  final _ipController = TextEditingController(text: '');
-  final int _port = 8765;
+  // USB forwarding is maintained by the CourtNow server.
+  static const _wsUrl = 'ws://127.0.0.1:8765';
 
-  // ngrok 주소인지 확인
-  bool get _isNgrok => _ipController.text.contains('ngrok');
-
-  String get _wsUrl {
-    final input = _ipController.text.trim();
-    if (input.startsWith('ws://') || input.startsWith('wss://')) {
-      return input; // 이미 전체 주소
-    }
-    return 'ws://$input:$_port'; // IP 주소
-  }
-
+  bool _reconnectEnabled = false;
+  Timer? _reconnectTimer;
+  Timer? _watchdog;
+  StreamSubscription? _subscription;
+  int _generation = 0;
+  DateTime _lastResponse = DateTime.now();
+  List<Offset> _roi = const [Offset(.35, .30), Offset(.65, .30), Offset(.92, .90), Offset(.08, .90)];
+  static const _emptyAnalysis = '전체 감지 인원: 0명 · 코트 내부 인원: 0명';
+  String _analysis = _emptyAnalysis;
   bool _streaming = false;
   // The server analyzes one frame per second; keep the default stream light.
   int _fps = 2;
@@ -79,7 +81,20 @@ class _StreamScreenState extends State<StreamScreen> {
   @override
   void initState() {
     super.initState();
-    _initCamera();
+    _initializeAndConnect();
+    _watchdog = Timer.periodic(const Duration(seconds: 2), (_) {
+      if (_connState == ConnState.connected &&
+          DateTime.now().difference(_lastResponse).inSeconds >= 10) {
+        _scheduleReconnect();
+      }
+    });
+  }
+
+  Future<void> _initializeAndConnect() async {
+    await _initCamera();
+    if (mounted && _camCtrl?.value.isInitialized == true) {
+      await _connect();
+    }
   }
 
   Future<void> _initCamera() async {
@@ -97,27 +112,38 @@ class _StreamScreenState extends State<StreamScreen> {
       imageFormatGroup: ImageFormatGroup.jpeg,
     );
 
-    await _camCtrl!.initialize();
+    try {
+      await _camCtrl!.initialize();
+      await _camCtrl!.lockCaptureOrientation(DeviceOrientation.portraitUp);
+    } on CameraException catch (error) {
+      if (mounted) setState(() => _errorMsg = '카메라 초기화 실패: ${error.code} · 카메라 권한을 확인해 주세요.');
+      return;
+    }
 
     // 플래시 완전히 끄기
-    await _camCtrl!.setFlashMode(FlashMode.off);
+    try { await _camCtrl!.setFlashMode(FlashMode.off); }
+    on CameraException catch (error) { debugPrint('플래시 미지원: ${error.code}'); }
     // 자동 플래시도 끄기
-    await _camCtrl!.setExposureMode(ExposureMode.auto);
+    try { await _camCtrl!.setExposureMode(ExposureMode.auto); }
+    on CameraException catch (error) { debugPrint('자동 노출 미지원: ${error.code}'); }
 
     if (mounted) setState(() {});
   }
 
   void _scheduleReconnect() {
-    if (!mounted) return;
+    if (!mounted || !_reconnectEnabled) return;
+    if (_reconnectTimer?.isActive ?? false) return;
+    _generation++;
     setState(() {
       _connState = ConnState.connecting;
       _streaming = false;
+      _analysis = _emptyAnalysis;
     });
     _stopImageStream();
 
     // 3초 후 자동 재연결
-    Future.delayed(const Duration(seconds: 3), () {
-      if (mounted && _connState == ConnState.connecting) {
+    _reconnectTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted && _reconnectEnabled) {
         _connect();
       }
     });
@@ -125,8 +151,15 @@ class _StreamScreenState extends State<StreamScreen> {
 
   // ── WebSocket 연결 ──────────────────────────────────────
   Future<void> _connect() async {
-    final ip = _ipController.text.trim();
-    if (ip.isEmpty) return;
+    _reconnectEnabled = true;
+    _reconnectTimer?.cancel();
+    final generation = ++_generation;
+    await _subscription?.cancel();
+    try {
+      await _channel?.sink.close().timeout(const Duration(seconds: 2));
+    } catch (_) { /* A failed socket must not prevent the next attempt. */ }
+    await _stopImageStream();
+    if (!mounted || generation != _generation) return;
 
     setState(() {
       _connState = ConnState.connecting;
@@ -138,16 +171,35 @@ class _StreamScreenState extends State<StreamScreen> {
       _channel = WebSocketChannel.connect(uri);
 
       await _channel!.ready.timeout(const Duration(seconds: 5));
+      if (!mounted || generation != _generation) return;
+      _lastResponse = DateTime.now();
 
-      _channel!.stream.listen(
-        (msg) => debugPrint('서버: $msg'),
+      _subscription = _channel!.stream.listen(
+        (msg) {
+          if (!mounted || generation != _generation) return;
+          _lastResponse = DateTime.now();
+          try {
+            final data = jsonDecode(msg as String) as Map;
+            final points = data['roi_points'] as List?;
+            if (mounted) setState(() {
+              if (points != null && points.length == 4) {
+                _roi = points.map((p) => Offset((p[0] as num).toDouble(), (p[1] as num).toDouble())).toList();
+              }
+              int displayCount(dynamic value) =>
+                  value is num && value.isFinite && value >= 0 ? value.toInt() : 0;
+              final total = displayCount(data['total_person_count']);
+              final inside = displayCount(data['person_count']);
+              _analysis = '전체 감지 인원: $total명 · 코트 내부 인원: $inside명';
+            });
+          } catch (e) { debugPrint('분석 응답 오류: $e'); }
+        },
         onError: (e) {
           debugPrint('연결 오류: $e');
-          _scheduleReconnect();
+          if (generation == _generation) _scheduleReconnect();
         },
         onDone: () {
           debugPrint('연결 종료 - 재연결 시도');
-          _scheduleReconnect();
+          if (generation == _generation) _scheduleReconnect();
         },
       );
 
@@ -159,14 +211,21 @@ class _StreamScreenState extends State<StreamScreen> {
 
       _startImageStream();
     } catch (e) {
+      if (!mounted || generation != _generation) return;
       setState(() {
         _connState = ConnState.error;
-        _errorMsg = '연결 실패: $ip:$_port';
+        _errorMsg = 'USB 연결을 기다리고 있습니다. PC에서 코트나우를 실행해 주세요.';
       });
+      _scheduleReconnect();
     }
   }
 
   void _disconnect() {
+    _reconnectEnabled = false;
+    _generation++;
+    _reconnectTimer?.cancel();
+    _subscription?.cancel();
+    _analysis = _emptyAnalysis;
     _stopImageStream();
     _channel?.sink.close(status.goingAway);
     _channel = null;
@@ -194,9 +253,19 @@ class _StreamScreenState extends State<StreamScreen> {
       _isSending = true;
       try {
         // CameraImage → JPEG 변환
+        final encodeWatch = Stopwatch()..start();
         final bytes = await _convertToJpeg(image);
+        encodeWatch.stop();
         if (bytes != null && _channel != null) {
+          final enqueueWatch = Stopwatch()..start();
           _channel!.sink.add(bytes);
+          enqueueWatch.stop();
+          if ((_framesSent + 1) % 10 == 0) {
+            debugPrint('[시간] frame=${_framesSent + 1} '
+                'jpeg=${encodeWatch.elapsedMilliseconds}ms '
+                'enqueue=${enqueueWatch.elapsedMilliseconds}ms '
+                'bytes=${bytes.length}');
+          }
           if (mounted) setState(() => _framesSent++);
         }
       } catch (e) {
@@ -207,10 +276,11 @@ class _StreamScreenState extends State<StreamScreen> {
     });
   }
 
-  void _stopImageStream() {
+  Future<void> _stopImageStream() async {
+    _streaming = false;
     try {
       if (_camCtrl != null && _camCtrl!.value.isStreamingImages) {
-        _camCtrl!.stopImageStream();
+        await _camCtrl!.stopImageStream();
       }
     } catch (e) {
       debugPrint('스트림 종료 오류: $e');
@@ -218,9 +288,16 @@ class _StreamScreenState extends State<StreamScreen> {
     _streaming = false;
   }
 
-  // CameraImage (YUV420/BGRA8888) → 실제 JPEG 변환
+  // JPEG는 그대로 전달하고 YUV420/BGRA8888은 JPEG로 변환합니다.
   Future<Uint8List?> _convertToJpeg(CameraImage image) async {
     try {
+      if (image.format.group == ImageFormatGroup.jpeg) {
+        final decoded = img.decodeImage(image.planes.first.bytes);
+        if (decoded == null) return null;
+        final portrait = portraitImage(decoded, _camCtrl!.description.sensorOrientation);
+        return Uint8List.fromList(img.encodeJpg(portrait, quality: 75));
+      }
+
       final output = img.Image(width: image.width, height: image.height);
 
       if (image.format.group == ImageFormatGroup.bgra8888) {
@@ -250,7 +327,8 @@ class _StreamScreenState extends State<StreamScreen> {
                 (y ~/ 2) * uPlane.bytesPerRow + (x ~/ 2) * uvPixelStride;
             final yp = yPlane.bytes[yIndex].toDouble();
             final up = uPlane.bytes[uvIndex].toDouble() - 128;
-            final vp = vPlane.bytes[uvIndex].toDouble() - 128;
+            final vIndex = (y ~/ 2) * vPlane.bytesPerRow + (x ~/ 2) * (vPlane.bytesPerPixel ?? 1);
+            final vp = vPlane.bytes[vIndex].toDouble() - 128;
             final r = (yp + 1.402 * vp).round().clamp(0, 255);
             final g = (yp - 0.344136 * up - 0.714136 * vp)
                 .round().clamp(0, 255);
@@ -260,7 +338,8 @@ class _StreamScreenState extends State<StreamScreen> {
         }
       }
 
-      return Uint8List.fromList(img.encodeJpg(output, quality: 75));
+      final portrait = portraitImage(output, _camCtrl!.description.sensorOrientation);
+      return Uint8List.fromList(img.encodeJpg(portrait, quality: 75));
     } catch (e) {
       debugPrint('JPEG 변환 오류: $e');
       return null;
@@ -270,19 +349,23 @@ class _StreamScreenState extends State<StreamScreen> {
   // ── 해상도 변경 ─────────────────────────────────────────
   Future<void> _changeResolution(ResolutionPreset preset) async {
     final wasStreaming = _streaming;
-    _stopImageStream();
+    await _stopImageStream();
     await _camCtrl?.dispose();
     setState(() => _resolution = preset);
     await _initCamera();
-    if (wasStreaming) _startImageStream();
+    if (wasStreaming) { _streaming = true; _startImageStream(); }
   }
 
   @override
   void dispose() {
+    _reconnectEnabled = false;
+    _generation++;
+    _reconnectTimer?.cancel();
+    _watchdog?.cancel();
+    _subscription?.cancel();
     _stopImageStream();
     _channel?.sink.close();
     _camCtrl?.dispose();
-    _ipController.dispose();
     super.dispose();
   }
 
@@ -328,6 +411,10 @@ class _StreamScreenState extends State<StreamScreen> {
 
   Widget _buildCameraPreview() {
     if (_camCtrl == null || !_camCtrl!.value.isInitialized) {
+      if (_errorMsg.isNotEmpty || widget.cameras.isEmpty) {
+        return Center(child: Text(_errorMsg.isNotEmpty ? _errorMsg : '사용 가능한 카메라가 없습니다.',
+          style: const TextStyle(color: Colors.white), textAlign: TextAlign.center));
+      }
       return const Center(child: CircularProgressIndicator(
         color: Color(0xFF007AFF)));
     }
@@ -335,13 +422,20 @@ class _StreamScreenState extends State<StreamScreen> {
       fit: StackFit.expand,
       children: [
         FittedBox(
-          fit: BoxFit.cover,
+          fit: BoxFit.contain,
           child: SizedBox(
             width: _camCtrl!.value.previewSize!.height,
             height: _camCtrl!.value.previewSize!.width,
-            child: CameraPreview(_camCtrl!),
+            child: Stack(fit: StackFit.expand, children: [
+              CameraPreview(_camCtrl!),
+              IgnorePointer(child: CustomPaint(painter: _RoiPainter(_roi))),
+            ]),
           ),
         ),
+        Positioned(left: 12, right: 12, bottom: 12,
+          child: Container(color: Colors.black54, padding: const EdgeInsets.all(8),
+            child: Text('사다리꼴에 맞춰 카메라 위치와 각도를 조절해 주세요.\n$_analysis',
+              textAlign: TextAlign.center, style: const TextStyle(color: Colors.white)))),
         if (_streaming)
           Positioned(
             top: 16, right: 16,
@@ -391,22 +485,11 @@ class _StreamScreenState extends State<StreamScreen> {
           Row(
             children: [
               Expanded(
-                child: TextField(
-                  controller: _ipController,
-                  keyboardType: TextInputType.url,
-                  enabled: _connState != ConnState.connected,
+                child: Text(
+                  _connState == ConnState.connected
+                    ? 'USB 자동 연결됨'
+                    : 'USB 연결 시 자동으로 연결됩니다',
                   style: const TextStyle(color: Colors.white, fontSize: 15),
-                  decoration: InputDecoration(
-                    hintText: 'IP 또는 ngrok 주소 입력',
-                    hintStyle: const TextStyle(color: Color(0xFF48484A)),
-                    filled: true,
-                    fillColor: const Color(0xFF2C2C2E),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: BorderSide.none),
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 14, vertical: 12),
-                  ),
                 ),
               ),
               const SizedBox(width: 10),
@@ -519,4 +602,19 @@ class _ConnBadge extends StatelessWidget {
       ),
     );
   }
+}
+
+class _RoiPainter extends CustomPainter {
+  final List<Offset> points;
+  _RoiPainter(this.points);
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (points.length != 4) return;
+    final scaled = points.map((p) => Offset(p.dx * size.width, p.dy * size.height)).toList();
+    final path = Path()..addPolygon(scaled, true);
+    canvas.drawPath(path, Paint()..color = Colors.green.withOpacity(.12));
+    canvas.drawPath(path, Paint()..color = Colors.greenAccent..style = PaintingStyle.stroke..strokeWidth = 3);
+  }
+  @override
+  bool shouldRepaint(covariant _RoiPainter oldDelegate) => oldDelegate.points != points;
 }

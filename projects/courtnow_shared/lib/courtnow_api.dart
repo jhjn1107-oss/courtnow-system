@@ -1,6 +1,78 @@
 import 'dart:async';
 import 'dart:convert';
+
 import 'package:http/http.dart' as http;
+
+/// The API is the authority; demo mode never truncates stored court arrays.
+class CourtDemo {
+  static Map<String, dynamic> offlineGym(Map<String, dynamic> gym) {
+    final copy = Map<String, dynamic>.from(gym);
+    copy['apiConnected'] = false;
+    copy['courtObservation'] = {
+      for (var i=0; i<(gym['courtCount'] as int? ?? 0); i++)
+        '$i': {'status':'unknown', 'reason':'api_unreachable', 'personCount':null,
+          'insidePersonCount':null, 'totalPersonCount':null, 'occupancy':null},
+    };
+    return copy;
+  }
+  static bool enabled(Map<String, dynamic> gym) => gym['demoMode'] == true;
+
+  static Map<String, dynamic> observations(Map<String, dynamic> gym) {
+    final result = Map<String, dynamic>.from(gym['courtObservation'] as Map? ?? {});
+    final first = result['0'] as Map?;
+    if (enabled(gym) && first?['status'] != 'active') {
+      result['0'] = {...?first, 'status': 'unknown', 'personCount': null};
+    }
+    return result;
+  }
+
+  static List<int> indices(Map<String, dynamic> gym) {
+    final count = gym['courtCount'] as int? ?? 0;
+    return List<int>.generate(enabled(gym) && count > 0 ? 1 : count, (i) => i);
+  }
+
+  static bool includesQueue(
+    Map<String, dynamic> gym,
+    Map<String, dynamic> item,
+  ) {
+    if (!enabled(gym)) return true;
+    final index = item['courtIndex'] as int? ?? -1;
+    return index == 0 || index == -1;
+  }
+
+  static String aiLabel(Map? observation, int status) {
+    if (observation?['status'] != 'active') {
+      return switch (status) {
+        0 => '사용 가능',
+        1 => '예약됨',
+        2 => '사용 중',
+        _ => '연결 대기',
+      };
+    }
+    return switch (observation?['occupancy']) {
+      'playing' => '경기 시작',
+      'occupied' => '사용 중',
+      'empty' => status == 1 ? '예약됨' : '사용 가능',
+      _ => status == 2 ? '사용 중' : (status == 1 ? '예약됨' : '사용 가능'),
+    };
+  }
+
+  static String countsLabel(Map? observation) {
+    final total = observation?['totalPersonCount'];
+    final inside = observation?['status'] == 'active'
+        ? (observation?['insidePersonCount'] ?? observation?['personCount']) : null;
+    return '전체 감지 인원: ${total is int && total >= 0 ? total : 0}명\n'
+        '코트 내부 인원: ${inside is int && inside >= 0 ? inside : 0}명';
+  }
+
+  static int? personCount(Map<String, dynamic>? observation) {
+    if (observation?['reason'] == 'feet_occluded' || observation?['reason'] == 'feet_recovering') return null;
+    final count = observation?['personCount'];
+    return observation?['status'] == 'active' && count is int && count >= 0
+        ? count
+        : null;
+  }
+}
 
 class CourtApiException implements Exception {
   final int statusCode;
@@ -53,12 +125,16 @@ class CourtApi {
   Future<bool> authenticateAdmin(String password) async {
     try {
       final response = await http
-          .post(Uri.parse('$baseUrl/api/admin/login'),
-              headers: const {'Content-Type': 'application/json'},
-              body: jsonEncode({'password': password}))
+          .post(
+            Uri.parse('$baseUrl/api/admin/login'),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({'password': password}),
+          )
           .timeout(const Duration(seconds: 4));
       if (response.statusCode != 200) return false;
-      _adminToken = (jsonDecode(response.body) as Map<String, dynamic>)['token'] as String?;
+      _adminToken =
+          (jsonDecode(response.body) as Map<String, dynamic>)['token']
+              as String?;
       return _adminToken != null;
     } catch (_) {
       return false;
@@ -68,9 +144,9 @@ class CourtApi {
   void signOutAdmin() => _adminToken = null;
 
   Map<String, String> get _headers => {
-        'Content-Type': 'application/json',
-        if (_adminToken != null) 'Authorization': 'Bearer $_adminToken',
-      };
+    'Content-Type': 'application/json',
+    if (_adminToken != null) 'Authorization': 'Bearer $_adminToken',
+  };
 
   Future<dynamic> request(
     String method,
@@ -79,18 +155,28 @@ class CourtApi {
     Map<String, dynamic>? query,
   }) async {
     final uri = Uri.parse('$baseUrl$path').replace(
-      queryParameters: query?.map((key, value) => MapEntry(key, value.toString())),
+      queryParameters: query?.map(
+        (key, value) => MapEntry(key, value.toString()),
+      ),
     );
     late http.Response response;
     switch (method) {
       case 'GET':
-        response = await http.get(uri, headers: _headers);
+        response = await http.get(uri, headers: _headers).timeout(const Duration(seconds: 4));
         break;
       case 'POST':
-        response = await http.post(uri, headers: _headers, body: jsonEncode(_jsonValue(body)));
+        response = await http.post(
+          uri,
+          headers: _headers,
+          body: jsonEncode(_jsonValue(body)),
+        );
         break;
       case 'PATCH':
-        response = await http.patch(uri, headers: _headers, body: jsonEncode(_jsonValue(body)));
+        response = await http.patch(
+          uri,
+          headers: _headers,
+          body: jsonEncode(_jsonValue(body)),
+        );
         break;
       case 'DELETE':
         response = await http.delete(uri, headers: _headers);
@@ -101,7 +187,9 @@ class CourtApi {
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw CourtApiException(response.statusCode, response.body);
     }
-    return response.body.isEmpty ? null : jsonDecode(utf8.decode(response.bodyBytes));
+    return response.body.isEmpty
+        ? null
+        : jsonDecode(utf8.decode(response.bodyBytes));
   }
 }
 
@@ -129,31 +217,31 @@ class Query {
   });
 
   Query where(String field, {required dynamic isEqualTo}) => Query(
-        collectionName,
-        parentId: parentId,
-        filterField: field,
-        filterValue: isEqualTo,
-        orderField: orderField,
-        resultLimit: resultLimit,
-      );
+    collectionName,
+    parentId: parentId,
+    filterField: field,
+    filterValue: isEqualTo,
+    orderField: orderField,
+    resultLimit: resultLimit,
+  );
 
   Query orderBy(String field) => Query(
-        collectionName,
-        parentId: parentId,
-        filterField: filterField,
-        filterValue: filterValue,
-        orderField: field,
-        resultLimit: resultLimit,
-      );
+    collectionName,
+    parentId: parentId,
+    filterField: filterField,
+    filterValue: filterValue,
+    orderField: field,
+    resultLimit: resultLimit,
+  );
 
   Query limit(int value) => Query(
-        collectionName,
-        parentId: parentId,
-        filterField: filterField,
-        filterValue: filterValue,
-        orderField: orderField,
-        resultLimit: value,
-      );
+    collectionName,
+    parentId: parentId,
+    filterField: filterField,
+    filterValue: filterValue,
+    orderField: orderField,
+    resultLimit: value,
+  );
 
   String get _path {
     if (collectionName == 'gyms') return '/api/gyms';
@@ -164,28 +252,43 @@ class Query {
   }
 
   Future<QuerySnapshot> get() async {
-    final raw = await CourtApi.instance.request('GET', _path, query: {
-      if (filterField != null) 'field': filterField,
-      if (filterField != null) 'equals': jsonEncode(_jsonValue(filterValue)),
-      if (orderField != null) 'order_by': orderField,
-      if (resultLimit != null) 'limit': resultLimit,
-    }) as List<dynamic>;
+    final raw = await CourtApi.instance.request(
+      'GET',
+      _path,
+      query: {
+        if (filterField != null) 'field': filterField,
+        if (filterField != null) 'equals': jsonEncode(_jsonValue(filterValue)),
+        if (orderField != null) 'order_by': orderField,
+        if (resultLimit != null) 'limit': resultLimit,
+      },
+    ) as List<dynamic>;
     final docs = raw
-        .map((item) => QueryDocumentSnapshot._(
-              (item as Map<String, dynamic>)['id'].toString(),
-              Map<String, dynamic>.from(item['data'] as Map),
-              DocumentReference(collectionName, item['id'].toString(), parentId: parentId),
-            ))
+        .map(
+          (item) => QueryDocumentSnapshot._(
+            (item as Map<String, dynamic>)['id'].toString(),
+            Map<String, dynamic>.from(item['data'] as Map),
+            DocumentReference(
+              collectionName,
+              item['id'].toString(),
+              parentId: parentId,
+            ),
+          ),
+        )
         .toList();
     return QuerySnapshot(docs);
   }
 
   Stream<QuerySnapshot> snapshots() async* {
+    QuerySnapshot? last;
     while (true) {
       try {
-        yield await get();
+        last = await get();
+        yield last;
       } catch (_) {
-        // Keep the UI alive while the local server is starting or reconnecting.
+        if (collectionName == 'gyms' && last != null) {
+          yield QuerySnapshot(last.docs.map((doc) => QueryDocumentSnapshot._(
+            doc.id, CourtDemo.offlineGym(doc.data()), doc.reference)).toList());
+        }
       }
       await Future<void>.delayed(const Duration(milliseconds: 700));
     }
@@ -196,15 +299,22 @@ class CollectionReference extends Query {
   const CollectionReference(super.collectionName, {super.parentId});
 
   DocumentReference doc([String? id]) => DocumentReference(
-        collectionName,
-        id ?? DateTime.now().microsecondsSinceEpoch.toString(),
-        parentId: parentId,
-      );
+    collectionName,
+    id ?? DateTime.now().microsecondsSinceEpoch.toString(),
+    parentId: parentId,
+  );
 
   Future<DocumentReference> add(Map<String, dynamic> data) async {
-    final raw = await CourtApi.instance.request('POST', _path, body: {'data': data})
-        as Map<String, dynamic>;
-    return DocumentReference(collectionName, raw['id'].toString(), parentId: parentId);
+    final raw = await CourtApi.instance.request(
+      'POST',
+      _path,
+      body: {'data': data},
+    ) as Map<String, dynamic>;
+    return DocumentReference(
+      collectionName,
+      raw['id'].toString(),
+      parentId: parentId,
+    );
   }
 }
 
@@ -231,7 +341,8 @@ class DocumentReference {
 
   Future<DocumentSnapshot> get() async {
     try {
-      final raw = await CourtApi.instance.request('GET', _path) as Map<String, dynamic>;
+      final raw =
+          await CourtApi.instance.request('GET', _path) as Map<String, dynamic>;
       return DocumentSnapshot._(
         id,
         Map<String, dynamic>.from(raw['data'] as Map),
@@ -239,17 +350,22 @@ class DocumentReference {
         true,
       );
     } on CourtApiException catch (error) {
-      if (error.statusCode == 404) return DocumentSnapshot._(id, null, this, false);
+      if (error.statusCode == 404)
+        return DocumentSnapshot._(id, null, this, false);
       rethrow;
     }
   }
 
   Stream<DocumentSnapshot> snapshots() async* {
+    DocumentSnapshot? last;
     while (true) {
       try {
-        yield await get();
+        last = await get();
+        yield last;
       } catch (_) {
-        // Retry after a short delay when the local server is unavailable.
+        if (collectionName == 'gyms' && last?.data() != null) {
+          yield DocumentSnapshot._(id, CourtDemo.offlineGym(last!.data()!), this, true);
+        }
       }
       await Future<void>.delayed(const Duration(milliseconds: 700));
     }
